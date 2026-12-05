@@ -1,0 +1,513 @@
+#include <WiFi.h>
+#include <Firebase_ESP_Client.h>
+#include <ESP32Servo.h>
+#include <DHT.h>
+
+// Provide the token generation process info
+#include 
+// Provide the RTDB payload printing info and other helper functions
+#include 
+// ================== WiFi Configuration ==================
+const char* WIFI_SSID = "";
+const char* WIFI_PASSWORD = "";
+
+// ================== Firebase Configuration ==================
+#define API_KEY ""
+#define DATABASE_URL ""
+
+// Firebase objects
+FirebaseData fbdo;
+FirebaseData stream;
+FirebaseAuth auth;
+FirebaseConfig config;
+
+// ================== Pin Definitions ==================
+#define SERVO_GATE 14
+#define TRIG_GATE 4
+#define ECHO_GATE 5
+#define SERVO_DOOR 15
+#define TRIG_DOOR 18
+#define ECHO_DOOR 19
+
+#define PIR_PIN 21
+#define FAN_PIN 23
+#define LED_PIN 22
+#define DHT_PIN 32
+#define LDR_PIN 34
+
+#define RAIN_PIN 35
+#define RAIN_SERVO_PIN 27
+#define PUMP_PIN 25
+
+// ================== Constants ==================
+const int gateDetectDistance = 50;
+const int gateClosed = 0;
+const int gateOpen = 90;
+const int doorDetectDistance = 25;
+const int doorClosed = 0;
+const int doorOpen = 90;
+
+const unsigned long pirActiveDuration = 5000;
+const int ldrThreshold = 2000;
+const int fanTempLow = 25;
+const int fanTempHigh = 30;
+const int rainThreshold = 1500;
+
+const int pwmFreq = 5000;
+const int pwmResolution = 8;
+
+// ================== Objects ==================
+Servo gateServo;
+Servo doorServo;
+Servo curtainServo;
+DHT dht(DHT_PIN, DHT11);
+
+// ================== Variables ==================
+bool carDetected = false;
+unsigned long carLeaveTime = 0;
+
+bool personDetected = false;
+unsigned long personLeaveTime = 0;
+
+bool motionDetected = false;
+unsigned long lastMotionTime = 0;
+
+bool manualGateControl = false;
+bool manualDoorControl = false;
+bool manualFanControl = false;
+bool manualLightControl = false;
+
+bool fountainOn = false;
+bool systemOn = true;
+bool wasRaining = false;
+
+unsigned long lastSensorUpdate = 0;
+unsigned long sendDataPrevMillis = 0;
+
+bool signupOK = false;
+
+// ================== Ultrasonic Function ==================
+long readUltrasonic(int trigPin, int echoPin) {
+  digitalWrite(trigPin, LOW);
+  delayMicroseconds(2);
+  digitalWrite(trigPin, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(trigPin, LOW);
+  
+  long duration = pulseIn(echoPin, HIGH, 30000);
+  long dist = duration * 0.034 / 2;
+  if (dist == 0) dist = 400;
+  return dist;
+}
+
+// ================== Rain Servo Control ==================
+void spinForward360() {
+  Serial.println("Rain detected → closing curtain");
+  curtainServo.write(0);
+  delay(650);
+  curtainServo.write(90);
+  Serial.println("Curtain closed");
+}
+
+void spinBackward360() {
+  Serial.println("Dry detected → opening curtain");
+  curtainServo.write(180);
+  delay(650);
+  curtainServo.write(90);
+  Serial.println("Curtain opened");
+}
+
+void handleRainSensor() {
+  int rainValue = analogRead(RAIN_PIN);
+  bool isRaining = (rainValue < rainThreshold);
+  
+  if (isRaining && !wasRaining) {
+    spinForward360();
+    Firebase.RTDB.setString(&fbdo, "sensors/rain", "Raining");
+  }
+  if (!isRaining && wasRaining) {
+    spinBackward360();
+    Firebase.RTDB.setString(&fbdo, "sensors/rain", "Dry");
+  }
+  
+  wasRaining = isRaining;
+}
+
+// ================== Temperature & Light Handlers ==================
+void handleTemperature() {
+  float temp = dht.readTemperature();
+  if (isnan(temp)) return;
+  
+  if (temp < fanTempLow) {
+    ledcWrite(FAN_PIN, 0);
+  } else if (temp > fanTempHigh) {
+    ledcWrite(FAN_PIN, 255);
+  } else {
+    int speed = map((int)temp, fanTempLow, fanTempHigh, 0, 255);
+    ledcWrite(FAN_PIN, speed);
+  }
+}
+
+void handleLDR() {
+  int ldrValue = analogRead(LDR_PIN);
+  
+  if (ldrValue < ldrThreshold) {
+    ledcWrite(LED_PIN, 255);
+  } else {
+    ledcWrite(LED_PIN, 0);
+  }
+}
+
+// ================== Update Sensors to Firebase ==================
+void updateSensorsToFirebase() {
+  if (millis() - lastSensorUpdate < 5000) return; // Changed to 5 seconds
+  lastSensorUpdate = millis();
+  
+  if (!Firebase.ready()) {
+    Serial.println("Firebase not ready, skipping sensor update");
+    return;
+  }
+  
+  // PIR
+  String pirStatus = (digitalRead(PIR_PIN) == HIGH) ? "Motion Detected" : "No Motion";
+  if (Firebase.RTDB.setString(&fbdo, "sensors/pir", pirStatus)) {
+    Serial.println("PIR: " + pirStatus);
+  }
+  
+  // LDR
+  int ldrValue = analogRead(LDR_PIN);
+  if (Firebase.RTDB.setInt(&fbdo, "sensors/ldr", ldrValue)) {
+    Serial.println("LDR: " + String(ldrValue));
+  }
+  
+  // Temperature
+  float temp = dht.readTemperature();
+  if (!isnan(temp)) {
+    if (Firebase.RTDB.setFloat(&fbdo, "sensors/temperature", temp)) {
+      Serial.println("Temp: " + String(temp) + "°C");
+    }
+  }
+  
+  // Rain
+  int rainValue = analogRead(RAIN_PIN);
+  String rainStatus = (rainValue < rainThreshold) ? "Raining" : "Dry";
+  if (Firebase.RTDB.setString(&fbdo, "sensors/rain", rainStatus)) {
+    Serial.println("Rain: " + rainStatus);
+  }
+}
+
+// ================== Stream Callback ==================
+void streamCallback(FirebaseStream data) {
+  Serial.println("\n========== FIREBASE COMMAND ==========");
+  Serial.println("✅ Stream Data Received!");
+  Serial.println("Full Path: " + data.streamPath());
+  Serial.println("Data Path: " + data.dataPath());
+  Serial.println("Data Type: " + data.dataType());
+  
+  String path = data.dataPath();
+  
+  // Gate Servo
+  if (path.endsWith("gateServo")) {
+    int angle = data.intData();
+    Serial.println("COMMAND: Move Gate to " + String(angle) + "°");
+    gateServo.write(angle);
+    delay(100);
+    Serial.println("Gate servo position: " + String(gateServo.read()) + "°");
+  }
+  
+  // Door Servo
+  if (path.endsWith("doorServo")) {
+    int angle = data.intData();
+    Serial.println("COMMAND: Move Door to " + String(angle) + "°");
+    doorServo.write(angle);
+    delay(100);
+    Serial.println("Door servo position: " + String(doorServo.read()) + "°");
+  }
+  
+  // Curtain Servo
+  if (path.endsWith("curtainServo")) {
+    int angle = data.intData();
+    Serial.println("COMMAND: Move Curtain to " + String(angle) + "°");
+    curtainServo.write(angle);
+    delay(100);
+    Serial.println("Curtain servo position: " + String(curtainServo.read()) + "°");
+  }
+  
+  // Fan Speed
+  if (path.endsWith("fanSpeed")) {
+    int speed = map(data.intData(), 0, 100, 0, 255);
+    Serial.println("COMMAND: Set Fan to " + String(data.intData()) + "%");
+    ledcWrite(FAN_PIN, speed);
+  }
+  
+  // Light Brightness
+  if (path.endsWith("lightBrightness")) {
+    int brightness = map(data.intData(), 0, 100, 0, 255);
+    Serial.println("COMMAND: Set Light to " + String(data.intData()) + "%");
+    ledcWrite(LED_PIN, brightness);
+  }
+  
+  // Fountain
+  if (path.endsWith("fountain")) {
+    String state = data.stringData();
+    Serial.println("COMMAND: Fountain " + state);
+    if (state == "on") {
+      ledcWrite(PUMP_PIN, 255);
+      fountainOn = true;
+    } else {
+      ledcWrite(PUMP_PIN, 0);
+      fountainOn = false;
+    }
+  }
+  
+  // System
+  if (path.endsWith("system")) {
+    String state = data.stringData();
+    Serial.println("COMMAND: System " + state);
+    systemOn = (state == "on");
+  }
+  
+  // Manual Controls
+  if (path.endsWith("manualGate")) {
+    manualGateControl = (data.stringData() == "on");
+    Serial.println("Manual Gate Control: " + String(manualGateControl ? "ON" : "OFF"));
+  }
+  
+  if (path.endsWith("manualDoor")) {
+    manualDoorControl = (data.stringData() == "on");
+    Serial.println("Manual Door Control: " + String(manualDoorControl ? "ON" : "OFF"));
+  }
+  
+  if (path.endsWith("manualFan")) {
+    manualFanControl = (data.stringData() == "on");
+    Serial.println("Manual Fan Control: " + String(manualFanControl ? "ON" : "OFF"));
+  }
+  
+  if (path.endsWith("manualLight")) {
+    manualLightControl = (data.stringData() == "on");
+    Serial.println("Manual Light Control: " + String(manualLightControl ? "ON" : "OFF"));
+  }
+  
+  Serial.println("======================================\n");
+}
+
+void streamTimeoutCallback(bool timeout) {
+  if (timeout) {
+    Serial.println("⚠️ Stream timeout - reconnecting...");
+  }
+}
+
+// ================== Setup ==================
+void setup() {
+  Serial.begin(115200);
+  Serial.println("\n\n=== ESP32 Smart Home Starting ===");
+  
+  // Pin Modes
+  pinMode(TRIG_GATE, OUTPUT);
+  pinMode(ECHO_GATE, INPUT);
+  pinMode(TRIG_DOOR, OUTPUT);
+  pinMode(ECHO_DOOR, INPUT);
+  pinMode(PIR_PIN, INPUT);
+  pinMode(LDR_PIN, INPUT);
+  pinMode(RAIN_PIN, INPUT);
+  
+  // PWM Setup (ESP32 Core 3.x)
+  ledcAttach(LED_PIN, pwmFreq, pwmResolution);
+  ledcAttach(FAN_PIN, pwmFreq, pwmResolution);
+  ledcAttach(PUMP_PIN, pwmFreq, pwmResolution);
+  
+  // Servo Setup
+  ESP32PWM::allocateTimer(0);
+  ESP32PWM::allocateTimer(1);
+  ESP32PWM::allocateTimer(2);
+  ESP32PWM::allocateTimer(3);
+  
+  gateServo.setPeriodHertz(50);
+  doorServo.setPeriodHertz(50);
+  curtainServo.setPeriodHertz(50);
+  
+  gateServo.attach(SERVO_GATE, 500, 2400);
+  doorServo.attach(SERVO_DOOR, 500, 2400);
+  curtainServo.attach(RAIN_SERVO_PIN, 500, 2400);
+  
+  Serial.println("Testing servos...");
+  
+  // Test Gate Servo
+  Serial.println("Testing Gate Servo (Pin 14)...");
+  gateServo.write(0);
+  delay(1000);
+  gateServo.write(90);
+  delay(1000);
+  gateServo.write(0);
+  Serial.println("Gate servo test done");
+  
+  // Test Door Servo
+  Serial.println("Testing Door Servo (Pin 15)...");
+  doorServo.write(0);
+  delay(1000);
+  doorServo.write(90);
+  delay(1000);
+  doorServo.write(0);
+  Serial.println("Door servo test done");
+  
+  // Test Curtain Servo
+  Serial.println("Testing Curtain Servo (Pin 27)...");
+  curtainServo.write(90);
+  delay(500);
+  curtainServo.write(0);
+  delay(1000);
+  curtainServo.write(180);
+  delay(1000);
+  curtainServo.write(90);
+  Serial.println("Curtain servo test done");
+  
+  // DHT Sensor
+  dht.begin();
+  
+  // WiFi Connection
+  Serial.print("Connecting to WiFi");
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  WiFi.persistent(true);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  
+  int wifi_retry = 0;
+  while (WiFi.status() != WL_CONNECTED && wifi_retry < 30) {
+    Serial.print(".");
+    delay(500);
+    wifi_retry++;
+  }
+  
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("\n❌ WiFi Connection Failed!");
+    Serial.println("Check SSID and Password!");
+    while(1); // Stop here
+  }
+  
+  Serial.println("\n✅ WiFi Connected!");
+  Serial.print("IP Address: ");
+  Serial.println(WiFi.localIP());
+  Serial.print("Signal Strength: ");
+  Serial.print(WiFi.RSSI());
+  Serial.println(" dBm");
+  
+  // Firebase Configuration
+  config.api_key = API_KEY;
+  config.database_url = DATABASE_URL;
+  
+  // Anonymous sign in
+  Serial.println("Signing up to Firebase...");
+  if (Firebase.signUp(&config, &auth, "", "")) {
+    Serial.println("✅ Firebase Sign Up OK");
+    signupOK = true;
+  } else {
+    Serial.printf("❌ Sign Up Error: %s\n", config.signer.signupError.message.c_str());
+  }
+  
+  config.token_status_callback = tokenStatusCallback;
+  
+  Firebase.begin(&config, &auth);
+  Firebase.reconnectWiFi(true);
+  
+  // Wait for Firebase to be ready
+  Serial.println("Waiting for Firebase to be ready...");
+  delay(2000);
+  
+  if (Firebase.ready() && signupOK) {
+    Serial.println("✅ Firebase Ready!");
+    
+    // Set initial status
+    Firebase.RTDB.setString(&fbdo, "status/connection", "online");
+    Firebase.RTDB.setString(&fbdo, "controls/system", "on");
+    
+    // Start stream
+    Serial.println("Starting Firebase stream...");
+    if (!Firebase.RTDB.beginStream(&stream, "/controls")) {
+      Serial.println("❌ Stream begin error: " + stream.errorReason());
+    } else {
+      Serial.println("✅ Stream started!");
+      Firebase.RTDB.setStreamCallback(&stream, streamCallback, streamTimeoutCallback);
+    }
+  } else {
+    Serial.println("❌ Firebase not ready!");
+    Serial.println("Error: " + String(config.signer.signupError.message.c_str()));
+  }
+  
+  Serial.println("\n=== Setup Complete ===\n");
+}
+
+// ================== Loop ==================
+void loop() {
+  // Update sensors to Firebase
+  if (Firebase.ready() && signupOK) {
+    updateSensorsToFirebase();
+  }
+  
+  if (!systemOn) return;
+  
+  // PIR Motion Detection
+  if (digitalRead(PIR_PIN) == HIGH) {
+    if (!motionDetected) {
+      motionDetected = true;
+      Serial.println("Motion detected!");
+    }
+    lastMotionTime = millis();
+  }
+  
+  if (motionDetected && (millis() - lastMotionTime) > pirActiveDuration) {
+    motionDetected = false;
+    if (!manualLightControl) ledcWrite(LED_PIN, 0);
+    if (!manualFanControl) ledcWrite(FAN_PIN, 0);
+    Serial.println("No motion - turning off");
+  }
+  
+  if (motionDetected) {
+    if (!manualLightControl) handleLDR();
+    if (!manualFanControl) handleTemperature();
+  }
+  
+  // Gate Control
+  if (!manualGateControl) {
+    long gateDistance = readUltrasonic(TRIG_GATE, ECHO_GATE);
+    if (gateDistance > 0 && gateDistance <= gateDetectDistance) {
+      if (!carDetected) {
+        gateServo.write(gateOpen);
+        carDetected = true;
+        Serial.println("Car detected - opening gate");
+      }
+    } else {
+      if (carDetected) {
+        carLeaveTime = millis();
+        carDetected = false;
+      }
+      if (millis() - carLeaveTime >= 1000) {
+        gateServo.write(gateClosed);
+      }
+    }
+  }
+  
+  // Door Control
+  if (!manualDoorControl) {
+    long doorDistance = readUltrasonic(TRIG_DOOR, ECHO_DOOR);
+    if (doorDistance > 0 && doorDistance <= doorDetectDistance) {
+      if (!personDetected) {
+        doorServo.write(doorOpen);
+        personDetected = true;
+        Serial.println("Person detected - opening door");
+      }
+    } else {
+      if (personDetected) {
+        personLeaveTime = millis();
+        personDetected = false;
+      }
+      if (millis() - personLeaveTime >= 1000) {
+        doorServo.write(doorClosed);
+      }
+    }
+  }
+  
+  // Rain Sensor
+  handleRainSensor();
+  
+  delay(100);
+}
